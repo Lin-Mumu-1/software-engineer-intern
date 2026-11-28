@@ -48,6 +48,8 @@ def create_batch(
     filename: str,
     accepted: list[dict],
     rejected: list[dict],
+    *,
+    batch_id: str | None = None,
 ) -> dict:
     """Insert the complete batch in a single MongoDB write."""
     cases = []
@@ -60,7 +62,7 @@ def create_batch(
         })
 
     batch = {
-        "_id": uuid4().hex,
+        "_id": batch_id if batch_id is not None else uuid4().hex,
         "filename": filename,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "cases": cases,

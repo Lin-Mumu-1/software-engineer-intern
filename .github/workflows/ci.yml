@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Pytest
+    runs-on: ubuntu-24.04
+
+    services:
+      mongo:
+        image: mongo:8
+        ports:
+          - "27017/tcp"
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'quit(db.adminCommand({ping:1}).ok === 1 ? 0 : 1)'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run pytest from the repository root
+        env:
+          MONGO_URL: "mongodb://127.0.0.1:${{ job.services.mongo.ports[27017] }}"
+        run: python -m pytest q1_api/
+
+  compose-build:
+    name: Docker Compose build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@v7
+
+      - name: Prepare the example configuration
+        working-directory: q3_deploy
+        run: cp .env.example .env
+
+      - name: Build the Compose images
+        working-directory: q3_deploy
+        run: docker compose build

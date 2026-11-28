@@ -9,6 +9,7 @@ import io
 import os
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
+from pathlib import Path
 
 from fastapi import (
     BackgroundTasks,
@@ -24,7 +25,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from pymongo import MongoClient
 from pymongo.collection import Collection
-from pymongo.errors import ConnectionFailure
+from pymongo.errors import ConnectionFailure, DuplicateKeyError
 
 from . import database, exports, integrations, processing
 from .validation import parse_applications_csv
@@ -33,15 +34,42 @@ from .workflow import REVIEW_RESULT, Status
 
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 
+def seed_sample(collection: Collection, source: str) -> None:
+    seed_id = "sample-batch"
+
+    if collection.find_one({"_id": seed_id}, {"_id": 1}) is not None:
+        return
+
+    path = Path(source)
+    with path.open(encoding="utf-8-sig", newline="") as csv_file:
+        accepted, rejected = parse_applications_csv(csv_file)
+
+    try:
+        database.create_batch(
+            collection,
+            path.name,
+            accepted,
+            rejected,
+            batch_id=seed_id,
+        )
+    except DuplicateKeyError:
+        # Another process may have inserted the same seed during startup.
+        if collection.find_one({"_id": seed_id}, {"_id": 1}) is None:
+            raise
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Reuse one MongoDB client for the lifetime of this API process.
     mongo_url = os.getenv("MONGO_URL", "mongodb://127.0.0.1:27017")
     database_name = os.getenv("MONGO_DB", "identity_verification")
 
     with MongoClient(mongo_url, serverSelectionTimeoutMS=3000) as client:
-        app.state.batches = client[database_name]["batches"]
+        collection = client[database_name]["batches"]
+        app.state.batches = collection
+
+        seed_path = os.getenv("SEED_CSV_PATH")
+        if seed_path:
+            seed_sample(collection, seed_path)
+
         yield
 
 
@@ -97,6 +125,11 @@ async def handle_remote_failure(
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
+
+@app.get("/api/ready")
+def readiness(collection: Batches):
+    collection.database.command("ping")
+    return {"ready": True}
 
 
 @app.post("/api/batches", status_code=201)
