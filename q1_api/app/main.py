@@ -4,19 +4,29 @@ Keep the ASGI entry point importable as `app.main:app` from q1_api/.
 Organize application modules within this package. The repository README
 defines fixed paths and names in section 2.
 """
+
 import io
 import os
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from pymongo import MongoClient
 from pymongo.collection import Collection
 from pymongo.errors import ConnectionFailure
 
-from . import database
+from . import database, exports, integrations, processing
 from .validation import parse_applications_csv
 from .workflow import REVIEW_RESULT, Status
 
@@ -26,7 +36,7 @@ MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Reuse one MongoDB client for the entire application process.
+    # Reuse one MongoDB client for the lifetime of this API process.
     mongo_url = os.getenv("MONGO_URL", "mongodb://127.0.0.1:27017")
     database_name = os.getenv("MONGO_DB", "identity_verification")
 
@@ -76,6 +86,14 @@ async def handle_database_failure(request: Request, error: ConnectionFailure):
     )
 
 
+@app.exception_handler(integrations.RemoteFailure)
+async def handle_remote_failure(
+    request: Request,
+    error: integrations.RemoteFailure,
+):
+    return JSONResponse(status_code=503, content={"detail": str(error)})
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
@@ -83,14 +101,14 @@ def health():
 
 @app.post("/api/batches", status_code=201)
 def import_batch(file: UploadFile, collection: Batches):
-    # Read one extra byte to detect a file over the limit.
+    # Read one extra byte so a file exactly at the size limit is accepted.
     raw = file.file.read(MAX_UPLOAD_BYTES + 1)
 
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "Upload exceeds 8 MiB; split the CSV")
 
     try:
-        # utf-8-sig accepts ordinary UTF-8 and UTF-8 files with a BOM.
+        # Accept UTF-8 files with or without a byte order mark.
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as error:
         raise HTTPException(422, "CSV must use UTF-8 encoding") from error
@@ -100,7 +118,6 @@ def import_batch(file: UploadFile, collection: Batches):
             io.StringIO(text, newline="")
         )
     except ValueError as error:
-        # Invalid headers or malformed CSV prevent the entire import.
         raise HTTPException(422, str(error)) from error
 
     return database.create_batch(
@@ -133,3 +150,31 @@ def review_case(case_id: str, review: ReviewRequest, collection: Batches):
     target = REVIEW_RESULT[(review.stage, review.decision)]
     return database.transition_case(collection, case_id, target)
 
+
+@app.post("/api/batches/{batch_id}/process", status_code=202)
+def start_processing(
+    batch_id: str,
+    background_tasks: BackgroundTasks,
+    collection: Batches,
+):
+    batch = database.find_batch(collection, batch_id)
+
+    if any(case["status"] == Status.PENDING.value for case in batch["cases"]):
+        # Pass the function itself so FastAPI runs it after sending the response.
+        background_tasks.add_task(
+            processing.process_batch,
+            collection,
+            batch_id,
+        )
+
+    return database.summarize_batch(batch)
+
+
+@app.post("/api/batches/{batch_id}/export")
+def export_cases(batch_id: str, collection: Batches):
+    result = exports.export_batch(collection, batch_id)
+
+    if result is None:
+        return Response(status_code=204)
+
+    return result

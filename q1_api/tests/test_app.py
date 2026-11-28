@@ -201,3 +201,199 @@ def test_invalid_header_returns_422(api):
     assert response.status_code == 422
     assert "Row 1" in response.json()["detail"]
     assert collection.count_documents({}) == 0
+
+
+def test_q2_ocr_and_delivery(sample, monkeypatch):
+    import csv
+    import io
+    import json
+
+    import httpx
+
+    from app import integrations
+
+    client, collection, batch, first_id = sample
+    batch_id = batch["batch_id"]
+    calls = {"ocr": 0, "delivery": []}
+    bad_scans = []
+
+    def handler(request):
+        if request.url.path == "/ocr/parse":
+            calls["ocr"] += 1
+            body = json.loads(request.content)
+
+            if "badscan" in body["image_ref"].lower():
+                bad_scans.append(body["case_id"])
+                return httpx.Response(422, json={"error": "unreadable image"})
+
+            return httpx.Response(
+                200,
+                json={
+                    "id_number": "TEST-ID-0001",
+                    "full_name": "Test Applicant",
+                    "dob": "1990-01-01",
+                    "issue_date": "2020-01-01",
+                    "confidence": 0.95,
+                },
+            )
+
+        assert request.url.path == "/ingest"
+        key = request.headers["Idempotency-Key"]
+        calls["delivery"].append((key, request.content))
+
+        if len(calls["delivery"]) == 1:
+            raise httpx.ReadTimeout("response lost", request=request)
+
+        return httpx.Response(
+            200,
+            json={"delivery_id": "DLV-0001", "idempotency_key": key},
+        )
+
+    monkeypatch.setattr(
+        integrations,
+        "new_client",
+        lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setenv("REMOTE_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("RETRY_BACKOFF_SECONDS", "0")
+
+    process_url = f"/api/batches/{batch_id}/process"
+    export_url = f"/api/batches/{batch_id}/export"
+
+    assert client.post(process_url).status_code == 202
+
+    detail = client.get(f"/api/batches/{batch_id}").json()
+    assert detail["counts"]["pending"] == 0
+    assert detail["counts"]["ocr_done"] == 38
+    assert detail["counts"]["ocr_failed"] == 5
+    assert calls["ocr"] == 43
+    assert len(set(bad_scans)) == 5
+
+    failed = client.get(
+        f"/api/batches/{batch_id}/cases",
+        params={"status": "ocr_failed"},
+    ).json()["items"]
+    assert all("unreadable image" in case["ocr_failure_reason"] for case in failed)
+
+    # Processing a finished batch must not call OCR again.
+    assert client.post(process_url).status_code == 202
+    assert calls["ocr"] == 43
+
+    assert review(client, first_id, 1, "approve").status_code == 200
+    assert review(client, first_id, 2, "approve").status_code == 200
+
+    exported = client.post(export_url)
+    assert exported.status_code == 200
+    body = exported.json()
+    assert body["receipt"]["delivery_id"] == "DLV-0001"
+
+    rows = list(csv.DictReader(io.StringIO(body["csv"])))
+    assert len(rows) == 1
+    assert rows[0]["case_ref"] == "APPL-2026-0001"
+    assert rows[0]["ocr_full_name"] == "Test Applicant"
+
+    # The retry must reuse both the identity and the exact file bytes.
+    assert len(calls["delivery"]) == 2
+    assert calls["delivery"][0] == calls["delivery"][1]
+    assert calls["delivery"][0][0] == body["export_id"]
+
+    saved = collection.find_one({"_id": batch_id})
+    assert saved["exports"][0]["receipt"]["delivery_id"] == "DLV-0001"
+
+    assert client.post(export_url).status_code == 204
+    assert len(calls["delivery"]) == 2
+
+
+def test_q2_failed_delivery_is_resumable(sample, monkeypatch):
+    import httpx
+
+    from app import integrations
+
+    client, collection, batch, case_id = sample
+    batch_id = batch["batch_id"]
+    export_url = f"/api/batches/{batch_id}/export"
+    sent = []
+
+    # Arrange a final-approved case using the Q1 state machine.
+    transition_case(collection, case_id, Status.OCR_DONE)
+    assert review(client, case_id, 1, "approve").status_code == 200
+    assert review(client, case_id, 2, "approve").status_code == 200
+
+    def handler(request):
+        key = request.headers["Idempotency-Key"]
+        sent.append((key, request.content))
+
+        if len(sent) == 1:
+            return httpx.Response(500, text="temporarily unavailable")
+
+        return httpx.Response(
+            200,
+            json={"delivery_id": "DLV-recovered", "idempotency_key": key},
+        )
+
+    monkeypatch.setattr(
+        integrations,
+        "new_client",
+        lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setenv("REMOTE_MAX_ATTEMPTS", "1")
+
+    assert client.post(export_url).status_code == 503
+
+    saved = collection.find_one({"_id": batch_id})
+    assert len(saved["exports"]) == 1
+    assert saved["exports"][0]["receipt"] is None
+
+    recovered = client.post(export_url)
+    assert recovered.status_code == 200
+    assert recovered.json()["receipt"]["delivery_id"] == "DLV-recovered"
+    assert sent[0] == sent[1]
+
+    # A different export must receive a different identity.
+    another = next(case for case in saved["cases"] if case["id"] != case_id)
+    transition_case(collection, another["id"], Status.OCR_DONE)
+    assert review(client, another["id"], 1, "approve").status_code == 200
+    assert review(client, another["id"], 2, "approve").status_code == 200
+    later = client.post(export_url)
+    assert later.status_code == 200
+    assert later.json()["export_id"] != recovered.json()["export_id"]
+    assert sent[2][0] != sent[0][0]
+
+    assert client.post(export_url).status_code == 204
+
+
+def test_q2_ocr_retry_limit(sample, monkeypatch):
+    import httpx
+
+    from app import integrations
+
+    client, _, batch, _ = sample
+    attempts = 0
+
+    def handler(request):
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(500, text="temporary OCR error")
+
+    monkeypatch.setattr(
+        integrations,
+        "new_client",
+        lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setenv("REMOTE_MAX_ATTEMPTS", "2")
+    monkeypatch.setenv("RETRY_BACKOFF_SECONDS", "0")
+
+    batch_id = batch["batch_id"]
+    assert client.post(f"/api/batches/{batch_id}/process").status_code == 202
+
+    detail = client.get(f"/api/batches/{batch_id}").json()
+    assert detail["counts"]["pending"] == 0
+    assert detail["counts"]["ocr_failed"] == 43
+    assert attempts == 43 * 2
+
+    failed = client.get(
+        f"/api/batches/{batch_id}/cases",
+        params={"status": "ocr_failed", "page_size": 100},
+    ).json()["items"]
+
+    assert all("after 2 attempts" in case["ocr_failure_reason"] for case in failed)

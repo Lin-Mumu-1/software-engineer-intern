@@ -115,11 +115,21 @@ def transition_case(
     collection: Collection,
     case_id: str,
     target: Status,
+    *,
+    ocr_fields: dict | None = None,
+    ocr_failure_reason: str | None = None,
 ) -> dict:
     expected = REQUIRED_PREVIOUS_STATUS[target]
 
-    # Match the ID and current status on the SAME case inside the array.
-    # Checking the status inside the write prevents conflicting approvals.
+    updates = {"cases.$.status": target.value}
+
+    if ocr_fields is not None:
+        updates["cases.$.ocr_fields"] = ocr_fields
+
+    if ocr_failure_reason is not None:
+        updates["cases.$.ocr_failure_reason"] = ocr_failure_reason
+
+    # Store the OCR result and the new status in the same database write.
     result = collection.update_one(
         {
             "cases": {
@@ -129,13 +139,13 @@ def transition_case(
                 }
             }
         },
-        {"$set": {"cases.$.status": target.value}},
+        {"$set": updates},
     )
 
     if result.matched_count == 1:
         return {"id": case_id, "status": target.value}
 
-    # Distinguish an unknown case (404) from a known case in the wrong state (409).
+
     batch = collection.find_one(
         {"cases.id": case_id},
         {"cases.$": 1},
